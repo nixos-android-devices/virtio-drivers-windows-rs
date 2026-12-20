@@ -1422,6 +1422,49 @@ impl Adapter {
         return Ok(interrupt_flags.unwrap());
     }
 
+    /// Returns the CPU physical base of the largest translated memory
+    /// resource at least `min_len` bytes long.
+    ///
+    /// The PCI configuration BAR contains the bus address Windows assigned
+    /// (e.g. 0x300000000), while the translated resource list contains the
+    /// address the host actually mapped (e.g. the Gunyah host-visible window
+    /// at 0x150000000). Mapping the shared-memory BAR through the bus address
+    /// makes BlobMap return an IPA with no stage-2 backing, so the guest's
+    /// first ring access raises a synchronous external abort.
+    fn translated_memory_base(full_descriptors: &[CM_FULL_RESOURCE_DESCRIPTOR], min_len: u64) -> Option<u64> {
+        let mut best: Option<(u64, u64)> = None;
+        for full_descriptor in full_descriptors {
+            let partial_descriptors = slice_from_raw_parts(
+                full_descriptor.PartialResourceList.PartialDescriptors.as_ptr(),
+                full_descriptor.PartialResourceList.Count as _
+            );
+            for desc in partial_descriptors {
+                let (start, length) = match desc.Type as u32 {
+                    CmResourceTypeMemory => unsafe {
+                        (desc.u.Memory.Start.QuadPart as u64, desc.u.Memory.Length as u64)
+                    },
+                    CmResourceTypeMemoryLarge => {
+                        let flags = desc.Flags as u32;
+                        if flags & CM_RESOURCE_MEMORY_LARGE_40 != 0 {
+                            unsafe { (desc.u.Memory40.Start.QuadPart as u64, (desc.u.Memory40.Length40 as u64) << 8) }
+                        } else if flags & CM_RESOURCE_MEMORY_LARGE_48 != 0 {
+                            unsafe { (desc.u.Memory48.Start.QuadPart as u64, (desc.u.Memory48.Length48 as u64) << 16) }
+                        } else if flags & CM_RESOURCE_MEMORY_LARGE_64 != 0 {
+                            unsafe { (desc.u.Memory64.Start.QuadPart as u64, (desc.u.Memory64.Length64 as u64) << 32) }
+                        } else {
+                            continue;
+                        }
+                    },
+                    _ => continue,
+                };
+                if length >= min_len && best.map_or(true, |(_, best_len)| length > best_len) {
+                    best = Some((start, length));
+                }
+            }
+        }
+        best.map(|(start, _)| start)
+    }
+
     pub fn start(&mut self, start_info: &DXGK_START_INFO, interface: DXGKRNL_INTERFACE) -> Result<u8, NtStatus> {
         crate::bringup::record("StartStage", 1);
         trace!("{}", function!());
@@ -1489,6 +1532,20 @@ impl Adapter {
             return Err(NtStatus(STATUS::UNSUCCESSFUL));
         };
 
+        // Prefer the translated (CPU physical) base for the shared-memory
+        // BAR. The config BAR only carries the bus address, which on Gunyah
+        // is not backed by a stage-2 mapping for the guest.
+        if let Some(base) = Self::translated_memory_base(full_descriptors, shmem.length) {
+            let bar = shmem.bar as usize;
+            if let Some((BarInfo::Memory { address, .. }, _)) = &mut pci_root.configuration_access.pci_bars[bar] {
+                crate::bringup::record("ShmemBarBusLow", *address as u32);
+                crate::bringup::record("ShmemBarBusHigh", (*address >> 32) as u32);
+                *address = base;
+                crate::bringup::record("ShmemBarPhysLow", base as u32);
+                crate::bringup::record("ShmemBarPhysHigh", (base >> 32) as u32);
+            }
+        }
+
         //info!("device type: {:?}", pci_transport.device_type());
         //info!("shared memory: {:?}", shmem);
         //info!("max control queue size: {:?}", pci_transport.max_queue_size(0));
@@ -1553,6 +1610,10 @@ impl Adapter {
 
         state.supported_capsets = supported_capsets;
         state.capset_info = capset_info.map(|i| (i, RwLock::new(None)));
+        crate::bringup::record("NumCapsets", num_capsets as u32);
+        crate::bringup::record("SupportedCapsets", supported_capsets.bits() as u32);
+        crate::bringup::record("NegotiatedFeaturesLo", negotiated_features.bits() as u32);
+        crate::bringup::record("NegotiatedFeaturesHi", (negotiated_features.bits() >> 32) as u32);
 
         let display_modes = chan.get_display_info()?;
         crate::bringup::record("StartStage", 11);
@@ -1630,6 +1691,7 @@ impl Adapter {
 
         //Err(NtStatus(STATUS::UNSUCCESSFUL))
 
+        crate::bringup::runtime::publish();
         Ok(num_scanouts)
 
         } else {
@@ -1705,6 +1767,18 @@ impl Adapter {
                 driver_caps.FlipCaps.set_FlipIndependent(true);
 
                 driver_caps.MaxQueuedFlipOnVSync = 1;
+                // Present-path allocation limits.  A zero slot id or texture
+                // shift makes the D3D runtime treat the adapter as having no
+                // usable 3D presentation path and refuse to load the UMD.
+                driver_caps.MaxAllocationListSlotId = 16;
+                unsafe {
+                    let caps = &mut driver_caps.PresentationCaps.__bindgen_anon_1.__bindgen_anon_1;
+                    caps.set_NoScreenToScreenBlt(1);
+                    caps.set_NoOverlapScreenBlt(1);
+                    caps.set_AlignmentShift(2);
+                    caps.set_MaxTextureWidthShift(12);
+                    caps.set_MaxTextureHeightShift(12);
+                }
                 driver_caps.MemoryManagementCaps.set_SectionBackedPrimary(true);
 
                 // GPU MMU emulation is currently broken
@@ -1727,13 +1801,22 @@ impl Adapter {
 
                 driver_caps.GpuEngineTopology.NbAsymetricProcessingNodes = Engine::TOTAL_COUNT;
                 driver_caps.SupportSmoothRotation = false as _;
-                driver_caps.SupportNonVGA = state.is_vga as _;
+                // A virtio-gpu function is a non-VGA display device. Reporting
+                // false here makes dxgkrnl fail the adapter after start
+                // (CM_PROB_FAILED_POST_START) before any child is queried.
+                driver_caps.SupportNonVGA = true as _;
 
                 driver_caps.MaxPointerWidth = 64;
                 driver_caps.MaxPointerHeight = 64;
                 driver_caps.PointerCaps.set_Monochrome(true);
                 driver_caps.PointerCaps.set_Color(true);
                 driver_caps.PointerCaps.set_MaskedColor(true);
+
+                crate::bringup::record("DriverCapsSize", core::mem::size_of::<DXGK_DRIVERCAPS>() as u32);
+                crate::bringup::record("DriverCapsOutSize", query_info.OutputDataSize);
+                crate::bringup::record("Caps_SupportNonVGA", driver_caps.SupportNonVGA as u32);
+                crate::bringup::record("Caps_WDDMVersion", driver_caps.WDDMVersion.0 as u32);
+                crate::bringup::record("Caps_NumEngines", driver_caps.GpuEngineTopology.NbAsymetricProcessingNodes as u32);
 
                 let copy_len = (query_info.OutputDataSize as usize).min(size_of::<DXGK_DRIVERCAPS>());
                 unsafe {
@@ -1842,6 +1925,16 @@ impl Adapter {
                 *display_caps_ext = unsafe { zeroed() };
                 Ok(())
             }
+            DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_PHYSICALADAPTERCAPS => {
+                // Do not fake this query. Returning a hand-built 20-byte
+                // caps structure with a zero physical-adapter handle leaves
+                // dxgkrnl with an invalid handle, and it later faults in
+                // DpiGetDriverVersion at boot. The four-entry
+                // UserModeDriverName is what actually fixes the D3D UMD
+                // load, so let dxgkrnl treat this query as unsupported, as
+                // the known-good build did.
+                Err(NtStatus(STATUS::NOT_SUPPORTED))
+            },
             //DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_PHYSICALADAPTERCAPS => {
             //    // FIXME: size seems to be invalid for whatever reason
             //    const _: () = assert!(size_of::<DXGK_PHYSICALADAPTERCAPS>() == 24);
@@ -2248,6 +2341,11 @@ impl Adapter {
                     let cache_map_info = map_info & MAP_CACHE_MASK;
                     alloc.set_mapped_physical_offset(pool_phys);
 
+                    // Honor the host's map type. The old unconditional MmNonCached
+                    // was a workaround for a missing stage-2 (the first access
+                    // aborted); with the accept transport it is wrong: a WC blob
+                    // mapped as Device memory cannot take ucrtbase's DC ZVA
+                    // memset (Data alignment fault 0x80000002).
                     let caching_type = match cache_map_info {
                         commands::VIRTIO_GPU_MAP_CACHE_NONE => {
                             warn!("{}: map blob returned unexpected caching type VIRTIO_GPU_MAP_CACHE_NONE for {:?}", function!(), &alloc);
@@ -2257,7 +2355,7 @@ impl Adapter {
                         commands::VIRTIO_GPU_MAP_CACHE_UNCACHED => MEMORY_CACHING_TYPE::MmNonCached,
                         commands::VIRTIO_GPU_MAP_CACHE_WC => MEMORY_CACHING_TYPE::MmWriteCombined,
                         _ => {
-                            error!("{}: map blob returned unkown caching type 0x{:x} for {:?}", function!(), map_info, &alloc);
+                            error!("{}: map blob returned unknown caching type 0x{:x} for {:?}", function!(), map_info, &alloc);
                             return Err(NtStatus(STATUS::IO_DEVICE_ERROR));
                         },
                     };
@@ -2415,6 +2513,7 @@ impl Adapter {
     /// held by WDDM objects remain reset-gated and cannot submit into freed
     /// buffers.
     pub fn reset_from_timeout(&mut self) -> Result<(), NtStatus> {
+        crate::bringup::runtime::publish();
         crate::bringup::record("TdrResetStage", 1);
         info!("{}: beginning adapter reset", function!());
 
@@ -2513,6 +2612,10 @@ impl Adapter {
         let state = self.state.as_ref()?;
 
         Some(state.queue_handler.channel())
+    }
+
+    pub fn supported_capsets(&self) -> CapsetMask {
+        self.state.as_ref().map(|s| s.supported_capsets).unwrap_or_default()
     }
 
     pub fn check_engine(&self, engine: Engine) -> bool {
@@ -3413,11 +3516,10 @@ impl Adapter {
             *child = unsafe { zeroed() };
 
             child.ChildDeviceType = DXGK_CHILD_DEVICE_TYPE::TypeVideoOutput;
-            child.ChildCapabilities.HpdAwareness = if is_vga {
-                DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessAlwaysConnected
-            } else {
-                DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessInterruptible
-            };
+            // crosvm does not send a hotplug indication at boot, so an
+            // interruptible child stays "not connected" and the post-start
+            // VidPn never gets a monitor. Report the wired-display truth.
+            child.ChildCapabilities.HpdAwareness = DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessAlwaysConnected;
 
             let video_output = unsafe { &mut child.ChildCapabilities.Type.VideoOutput};
 
@@ -3426,10 +3528,12 @@ impl Adapter {
             // and this doesn't:
             // *(&mut child.ChildCapabilities.Type.VideoOutput.InterfaceTechnology) = D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_INTERNAL;
 
+            // The working viogpudo DOD reports a wired external output
+            // (HD15); VOT_OTHER leaves dxgkrnl unable to add the adapter.
             video_output.InterfaceTechnology = if is_vga {
                 D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_INTERNAL
             } else {
-                D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_OTHER
+                D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_HD15
             };
             video_output.MonitorOrientationAwareness = D3DKMDT_MONITOR_ORIENTATION_AWARENESS::D3DKMDT_MOA_NONE;
             video_output.SupportsSdtvModes = false as _;

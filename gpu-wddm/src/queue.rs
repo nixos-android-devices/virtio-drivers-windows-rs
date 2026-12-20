@@ -82,6 +82,7 @@ use virtio_drivers::{
 use spin::{
     mutex::SpinMutex,
     rwlock::RwLock,
+    Once,
 };
 
 use crate::adapter::*;
@@ -1742,6 +1743,11 @@ pub struct BlobMapHandle {
 /// instance).  See [`BlobMapHandle`].
 static CHANNEL_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// One BAR offset allocator for the whole host-visible shmem window, shared by
+/// every WDDM device. Created on the first device start; the window size comes
+/// from the virtio-gpu shmem capability and is identical for all devices.
+static SHARED_BAR_ALLOCATOR: Once<SpinMutex<offset_allocator::Allocator>> = Once::new();
+
 struct GpuData {
     guest_alloc_supported: bool,
     boot_pool: Option<crate::boot_pool::BootPool>,
@@ -1762,7 +1768,13 @@ struct GpuData {
 
     resource_id: SimpleIdAllocator,
     context_id: SimpleIdAllocator,
-    offset_allocator: SpinMutex<offset_allocator::Allocator>,
+    /// One allocator for the whole host-visible BAR window, shared by every
+    /// WDDM device on this adapter. A per-device allocator handed each new
+    /// device the same starting offsets (0x10000, ...); the host then tried
+    /// to runtime-SHARE a second parcel at IPAs an existing device already
+    /// had mapped, the RM refused those shares, and the new vdrm device
+    /// failed to come up (taking DWM's composition with it).
+    offset_allocator: &'static SpinMutex<offset_allocator::Allocator>,
     irq: AtomicU32,
     //fence: CachePadded<AtomicU64>,
     fence: FenceTracker,
@@ -1790,6 +1802,28 @@ impl GpuData {
     fn new(interface: DxgkInterface, shmem: VirtioCapabilityInfo, boot_pool: Option<crate::boot_pool::BootPool>, host3d_budget: u64, guest_alloc_supported: bool) -> impl Init<Self, NtStatus> {
         let shmem_pages = (shmem.length / (PAGE_SIZE as u64)) as u32;
 
+        // The Gunyah host cannot SHARE a blob whose guest address overlaps a
+        // mapping that is already live, and the offset a blob gets here is the
+        // guest BAR address the host will SHARE at. The UEFI/firmware GPU
+        // stack uses the first megabytes of this window before Windows loads;
+        // its parcels outlive the GPU reset (resources are dropped without
+        // unmapping), so those early IPAs stay unshareable for the whole VM
+        // lifetime. Keep the first 16 MiB permanently allocated so every
+        // runtime blob map starts past that region (this also covers the
+        // host's "cannot SHARE at the BAR base" guard).
+        //
+        // The allocator itself is process-wide: several WDDM devices (DWM,
+        // LogonUI, explorer, apps) share the one BAR window, and per-device
+        // allocators all started at the same offsets, colliding at the same
+        // IPAs and getting their runtime SHAREs refused by the RM.
+        let offset_allocator = SHARED_BAR_ALLOCATOR.call_once(|| {
+            let mut allocator = offset_allocator::Allocator::with_max_allocs(shmem_pages, 1024 * 1024);
+            if let Some(reserved) = allocator.allocate(4096) {
+                core::mem::forget(reserved);
+            }
+            SpinMutex::new(allocator)
+        });
+
         init!(Self {
             guest_alloc_supported,
             boot_pool,
@@ -1801,7 +1835,7 @@ impl GpuData {
             generation: CHANNEL_GENERATION.fetch_add(1, Ordering::Relaxed),
             resource_id: SimpleIdAllocator::new(1),
             context_id: SimpleIdAllocator::new(1),
-            offset_allocator: SpinMutex::new(offset_allocator::Allocator::with_max_allocs(shmem_pages, 1024 * 1024)),
+            offset_allocator,
             fence: FenceTracker::new(),
             //fence: CachePadded::new(AtomicU64::new(0)),
             irq: AtomicU32::new(0),
@@ -2341,54 +2375,74 @@ impl GpuChannel {
     pub fn resource_map_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, size: u64) -> Result<(BlobMapHandle, u64, u32), NtStatus> {
         let pages = (size / (PAGE_SIZE as u64)) as u32;
 
-        let alloc = self.data.offset_allocator.lock().allocate(pages).ok_or(STATUS::NO_MEMORY)?;
-        let bar_offset = (alloc.offset as u64) * (PAGE_SIZE as u64);
-        let handle = BlobMapHandle {
-            alloc,
-            bar_offset,
-            generation: self.data.generation,
-        };
+        // The host maps a blob by runtime-SHARE-ing its backing at the BAR
+        // address this slot picks. The RM can refuse that share (it is
+        // address-dependent and, in our stack, regularly hits the first blobs
+        // of a new vdrm device), which used to fail the whole device creation.
+        // Retry with a fresh BAR slot so the host shares at a different guest
+        // address; each attempt is a new host command, so the RM sees a new
+        // parcel instead of the same refused one.
+        let mut last_status = NtStatus(STATUS::UNSUCCESSFUL);
+        for attempt in 0..64 {
+            let alloc = self.data.offset_allocator.lock().allocate(pages).ok_or(STATUS::NO_MEMORY)?;
+            let bar_offset = (alloc.offset as u64) * (PAGE_SIZE as u64);
+            let handle = BlobMapHandle {
+                alloc,
+                bar_offset,
+                generation: self.data.generation,
+            };
 
-        let cmd = commands::ResourceMapBlob {
-            header: self.new_header(commands::Command::RESOURCE_MAP_BLOB, true, Some(ctx_id), None),
-            resource_id: res_id.get(),
-            _padding: 0,
-            offset: bar_offset,
-        };
+            let cmd = commands::ResourceMapBlob {
+                header: self.new_header(commands::Command::RESOURCE_MAP_BLOB, true, Some(ctx_id), None),
+                resource_id: res_id.get(),
+                _padding: 0,
+                offset: bar_offset,
+            };
 
-        let map_info = match self.control.request_blocking::<_, commands::RespMapInfo>(cmd) {
-            Ok(map_info) => map_info,
-            Err(status) => {
-                // On timeout the request may still be queued host-side: freeing
-                // the offset here would let a later allocation reuse a BAR
-                // offset the host is still about to map. Skip the free; the
-                // allocator dies with the channel on reset anyway. Otherwise
-                // the host refused the mapping and the offset was never
-                // published, so it is still owned by this allocator.
-                if status != NtStatus(STATUS::TIMEOUT) {
-                    self.data.offset_allocator.lock().free(alloc);
+            let map_info = match self.control.request_blocking::<_, commands::RespMapInfo>(cmd) {
+                Ok(map_info) => map_info,
+                Err(status) => {
+                    // On timeout the request may still be queued host-side: freeing
+                    // the offset here would let a later allocation reuse a BAR
+                    // offset the host is still about to map. Skip the free; the
+                    // slot cannot be safely reused. Otherwise the host refused the
+                    // request before publishing the mapping and owns no mapping.
+                    if status != NtStatus(STATUS::TIMEOUT) {
+                        self.data.offset_allocator.lock().free(alloc);
+                    }
+                    return Err(status);
                 }
-                return Err(status);
-            }
-        };
-        if let Err(status) = map_virtio_error!(map_info.header.check_type(commands::Command::OK_MAP_INFO)).inspect_err(|_|
-            warn!("{}: failed to map blob {}", function!(), res_id.get())
-        ) {
-            self.data.offset_allocator.lock().free(alloc);
-            return Err(status);
-        }
+            };
 
-        let mapping_offset = crate::boot_pool::mapping_offset(
-            map_info.map_info, map_info._padding, bar_offset,
-        );
-        Ok((handle, mapping_offset, map_info.map_info))
+            match map_virtio_error!(map_info.header.check_type(commands::Command::OK_MAP_INFO)) {
+                Ok(()) => {
+                    let mapping_offset = crate::boot_pool::mapping_offset(
+                        map_info.map_info, map_info._padding, bar_offset,
+                    );
+                    return Ok((handle, mapping_offset, map_info.map_info));
+                }
+                Err(status) => {
+                    // Do NOT return the refused slot to the allocator: the RM
+                    // refused a SHARE at this guest address, and handing the
+                    // same address to the next attempt (or the next device)
+                    // just fails again. Burning the slot both makes this
+                    // retry land elsewhere and keeps future blobs off a stuck
+                    // IPA. The BAR window is large; a few pages per refusal.
+                    last_status = status;
+                    crate::bringup::record("BlobMapRetry", attempt as u32 + 1);
+                    if attempt == 63 {
+                        warn!("{}: failed to map blob {} after {} attempts", function!(), res_id.get(), attempt + 1);
+                    }
+                }
+            }
+        }
+        Err(last_status)
     }
 
     pub fn resource_unmap_blob(&self, id: NonZero<u32>, handle: BlobMapHandle) -> Result<(), NtStatus> {
-        // A handle from another generation belongs to an allocator that was
-        // destroyed by a TDR reset.  Dropping it is the only correct action:
-        // freeing it here would release a node this allocator never handed out
-        // (offset-allocator's `assert!(used)` -> panic -> 0xDEADDEAD).
+        // A handle from another generation belongs to an allocator state
+        // created before a TDR reset. Do not free it through the current
+        // state; treat it as stale.
         if handle.generation != self.data.generation {
             warn!(
                 "{}: dropping stale blob mapping for resource {} (generation {} != {})",
@@ -2405,9 +2459,15 @@ impl GpuChannel {
         // Free the BAR offset only after the host processed the unmap: the
         // offset must not be reused while the host may still hold the mapping.
         let result = self.control.request_blocking::<_, commands::CtrlHeader>(cmd);
-        self.data.offset_allocator.lock().free(handle.alloc);
+        if result.is_ok() {
+            self.data.offset_allocator.lock().free(handle.alloc);
+        } else {
+            // The host may still hold the SHARE/mapping at this guest
+            // address. Reusing the offset would collide with it and every
+            // later share there would be refused; burn the slot instead.
+            warn!("{}: unmap blob {} failed, keeping BAR slot reserved", function!(), id.get());
+        }
         result?;
-
         Ok(())
     }
 
@@ -2916,9 +2976,21 @@ impl QueueHandler {
     }
 
     pub fn get_shmem_slice(&self) -> (u64, u64) {
-        let phys = self.data.interface.get_physical_bar_address(self.data.shmem.bar).unwrap() + self.data.shmem.offset;
-        let size = self.data.shmem.length;
-        (phys, size)
+        // The shared-memory BAR is where the host shares runtime blobs: with
+        // VmAccept::Sync the SHARE lands at the guest's own (translated) BAR
+        // address, and the in-VM accept module maps it into the guest's
+        // stage-2 there. A blob segment based anywhere else -- in particular
+        // at the host allocator's address below the BAR, where the host maps
+        // the region for itself -- describes memory the guest cannot reach,
+        // and its first user access is a synchronous external abort.
+        let bar = self.data.shmem.bar;
+        match self.data.interface.get_physical_bar_address(bar) {
+            Some(base) => (base + self.data.shmem.offset, self.data.shmem.length),
+            None => {
+                error!("shared-memory BAR {} has no translated address", bar);
+                (0, self.data.shmem.length)
+            }
+        }
     }
 
     pub fn host3d_budget(&self) -> u64 {

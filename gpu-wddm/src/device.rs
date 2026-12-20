@@ -162,6 +162,7 @@ impl Drop for QueryBuffer {
 pub struct Device {
     pub tag: u64,
     chan: GpuChannel,
+    supported_capsets: CapsetMask,
     main_context: RwLock<Option<Context3D>>,
     virgl_blit_context: RwLock<Option<VirglBlitContext>>,
     query_buffer: SpinMutex<Option<QueryBuffer>>,
@@ -191,6 +192,7 @@ impl Device {
         Ok(Arc::try_new(Self {
             tag: VIRTIO_GPU_DEVICE_TAG,
             chan: parent.queue_channel().ok_or(STATUS::REINITIALIZATION_NEEDED)?,
+            supported_capsets: parent.supported_capsets(),
             main_context: RwLock::new(None),
             virgl_blit_context: RwLock::new(None),
             query_buffer: SpinMutex::new(None),
@@ -229,7 +231,15 @@ impl Device {
             return Err(NtStatus(STATUS::NOT_SUPPORTED));
         }
 
-        if self.main_context.read().is_some() {
+        let requested_capset = params.capset_id;
+        if let Some(existing) = self.main_context.read().as_ref() {
+            if existing.capset == requested_capset {
+                // The UMD repeats the same ContextInit escape when it re-creates
+                // a device; keep the existing host context instead of burning a
+                // second one on every retry.
+                return Ok(());
+            }
+
             error!("{}: device already has a virtio context initialized: {:?}", function!(), self);
         }
 
@@ -255,6 +265,50 @@ impl Device {
         debug!("{}: debug name {}, main {:?}, blit {:?}", function!(), params.debug_name(), self.main_context, self.virgl_blit_context);
 
         Ok(())
+    }
+
+    /// Allocations can be opened on a device whose UMD never sent ContextInit
+    /// (the runtime creates internal allocations around device setup, and some
+    /// secondary D3D devices skip the ICD's device-context escape). Create a
+    /// default virgl context so the device-specific allocation can attach
+    /// instead of failing every open with REINITIALIZATION_NEEDED.
+    pub fn ensure_context_for_attach(&self) -> Result<(), NtStatus> {
+        if self.main_context.read().is_some() {
+            return Ok(());
+        }
+
+        crate::bringup::record("LazyCtxAttach", 1);
+        /* The Windows vdrm client submits DRM/msm command streams (the ICD's
+         * ContextInit uses CapsetId::Drm). Creating a Virgl2 context here
+         * would accept the allocation opens but the host then rejects the
+         * first msm submission with EINVAL, leaving DWM on a black screen.
+         * Match the UMD's capset, and only fall back to Virgl2 on hosts that
+         * do not expose DRM. */
+        let lazy_capset = if self.supported_capsets.contains(CapsetMask::DRM) {
+            CapsetId::Drm
+        } else {
+            CapsetId::Virgl2
+        };
+        let mut debug_name = [0u8; 64];
+        let name = b"kmd-lazy-win32";
+        debug_name[..name.len()].copy_from_slice(name);
+        let context_init = ContextInit {
+            tag: ESCAPE_CONTEXT_INIT_TAG,
+            capset_id: lazy_capset,
+            num_rings: 64,
+            debug_name,
+        };
+
+        match self.init_context(self.supported_capsets, &context_init) {
+            Ok(()) => {
+                crate::bringup::record("LazyCtxAttachOk", 1);
+                Ok(())
+            },
+            Err(e) => {
+                crate::bringup::record("LazyCtxAttachFail", e.0.to_u32());
+                Err(e)
+            },
+        }
     }
 
     pub fn context(&self) -> Option<NonZero<u32>> {

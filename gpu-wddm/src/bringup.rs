@@ -25,6 +25,8 @@ pub mod runtime {
         // P1: fast path actually taken / mapping failed (fell back) / copies run.
         PresentLocalTaken, PresentLocalMapFail, LocalCopyDone, LocalCopySyncFallback,
         LocalCopyWake, LocalCopyPublish,
+        QueryChildStatusEnter, QueryChildStatusExit,
+        QueryDeviceDescriptorEnter, QueryDeviceDescriptorExit,
         Count,
     }
 
@@ -114,6 +116,8 @@ pub mod runtime {
                 "RtStdAllocSharedPrimary", "RtStdAllocShadow", "RtStdAllocStaging", "RtStdAllocOther",
                 "RtPresentLocalTaken", "RtPresentLocalMapFail", "RtLocalCopyDone", "RtLocalCopySyncFallback",
                 "RtLocalCopyWake", "RtLocalCopyPublish",
+                "RtQueryChildStatusEnter", "RtQueryChildStatusExit",
+                "RtQueryDeviceDescriptorEnter", "RtQueryDeviceDescriptorExit",
             ];
             const SLOT_NAMES: [&str; Slot::Count as usize] = [
                 "RtPresentLastSrcFormat", "RtPresentLastDstFormat",

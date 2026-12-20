@@ -1022,9 +1022,15 @@ impl Allocation {
         }
 
         let mut attached = self.device_specific.lock();
-        let context_id = device.context().ok_or(STATUS::REINITIALIZATION_NEEDED).inspect_err(|e|
-            error!("{}: context on device {:?} was not initialized yet", function!(), device)
-        )?;
+        let context_id = match device.context() {
+            Some(context_id) => context_id,
+            None => {
+                device.ensure_context_for_attach().inspect_err(|e|
+                    error!("{}: context on device {:?} was not initialized and lazy init failed: {:?}", function!(), device, e)
+                )?;
+                device.context().ok_or(STATUS::REINITIALIZATION_NEEDED)?
+            },
+        };
 
         if let Some(device_specific) = attached.get(&context_id).and_then(|ds| ds.upgrade()) {
             if owned {

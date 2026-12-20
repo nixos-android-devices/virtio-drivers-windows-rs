@@ -81,21 +81,14 @@ pub fn ewdk() -> EwdkConfig {
 
     assert!(target.contains("-windows-msvc"));
 
-    let lines: Vec<_> = Command::new("bash")
-        .args(["-c", "source ../ewdk.env; source ../../ewdk.env; echo $VCTOOLSDIR; echo $WINSDKDIR; echo $WINSDKVER; echo $VFSOVERLAY"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|stdout| Some(stdout.split("\n").map(String::from).filter(|s| !s.is_empty()).collect()))
-        .unwrap();
+    // Native Windows build: take the paths from the environment instead of
+    // sourcing the Linux EWDK shell files.
+    let vc_tools_dir = std::env::var("VCTOOLSDIR").expect("VCTOOLSDIR");
+    let win_sdk_dir = std::env::var("WINSDKDIR").expect("WINSDKDIR");
+    let win_sdk_version = std::env::var("WINSDKVER").expect("WINSDKVER");
+    let vfs_overlay = std::env::var("VFSOVERLAY").unwrap_or_default();
 
-    let vc_tools_dir = lines.get(0).unwrap();
-    let win_sdk_dir = lines.get(1).unwrap();
-    let win_sdk_version = lines.get(2).unwrap();
-    let vfs_overlay = lines.get(3).unwrap();
-
-    let ewdk_config = EwdkConfig::new(vc_tools_dir, win_sdk_dir, win_sdk_version, vfs_overlay, arch);
+    let ewdk_config = EwdkConfig::new(&vc_tools_dir, &win_sdk_dir, &win_sdk_version, &vfs_overlay, arch);
 
     println!("EWDK Config: {:?}", ewdk_config);
 
@@ -110,8 +103,8 @@ const DXGKDDI_INTERFACE_VERSION: &'static str = "DXGKDDI_INTERFACE_VERSION_WDDM2
 pub fn ewdk_cc() -> cc::Build {
     let ewdk_config = ewdk();
 
-    let kernel_include_dir = ewdk_config.kernel_include_path(true);
-    let shared_include_dir = ewdk_config.shared_include_path(true);
+    let kernel_include_dir = ewdk_config.kernel_include_path(false);
+    let shared_include_dir = ewdk_config.shared_include_path(false);
     let kernel_arch_define = ewdk_config.kernel_arch_define();
 
     let mut build = cc::Build::new();
@@ -138,8 +131,7 @@ pub fn ewdk_cc() -> cc::Build {
         .flag(format!("-D{}", kernel_arch_define))
         .flag(format!("-I{}", shared_include_dir))
         .flag(format!("-I{}", kernel_include_dir))
-        .flag(format!("-I{}/crt", kernel_include_dir))
-        .flag(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay));
+        .flag(format!("-I{}/crt", kernel_include_dir));
 
     build
 }
@@ -147,9 +139,9 @@ pub fn ewdk_cc() -> cc::Build {
 pub fn ewdk_bindgen() -> bindgen::Builder {
     let ewdk_config = ewdk();
 
-    let wdf_include_dir = ewdk_config.wdf_include_path(true);
-    let kernel_include_dir = ewdk_config.kernel_include_path(true);
-    let shared_include_dir = ewdk_config.shared_include_path(true);
+    let wdf_include_dir = ewdk_config.wdf_include_path(false);
+    let kernel_include_dir = ewdk_config.kernel_include_path(false);
+    let shared_include_dir = ewdk_config.shared_include_path(false);
     let kernel_arch_define = ewdk_config.kernel_arch_define();
 
     //let mut bindgen = bindgen::Builder::default();
@@ -173,6 +165,5 @@ pub fn ewdk_bindgen() -> bindgen::Builder {
         .clang_arg(format!("-I{}", wdf_include_dir))
         //.clang_arg(format!("-I{}", user_include_dir))
         .clang_arg(format!("-I{}/crt", kernel_include_dir))
-        .clang_arg(format!("-vfsoverlay{}", &ewdk_config.vfs_overlay))
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
 }

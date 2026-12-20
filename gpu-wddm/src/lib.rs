@@ -449,6 +449,7 @@ unsafe extern "C" fn query_child_relations(adapter: HANDLE, child_relations: *mu
 }
 
 unsafe extern "C" fn query_child_status(adapter: HANDLE, child_status: *mut DXGK_CHILD_STATUS, non_destructive_only: BOOLEAN) -> NTSTATUS {
+    diag::hit(Stat::QueryChildStatusEnter);
     bringup::event("QueryChildStatus", 0);
     info!("{}", function!());
     let gpu = check_handle!(adapter: Adapter);
@@ -460,7 +461,7 @@ unsafe extern "C" fn query_child_status(adapter: HANDLE, child_status: *mut DXGK
     };
 
     if child_status.ChildUid >= num_scanouts {
-        return STATUS::INVALID_PARAMETER.to_u32();
+        diag::hit(Stat::QueryChildStatusExit); return STATUS::INVALID_PARAMETER.to_u32();
     }
 
     match child_status.Type {
@@ -476,10 +477,12 @@ unsafe extern "C" fn query_child_status(adapter: HANDLE, child_status: *mut DXGK
         }
     }
 
+    diag::hit(Stat::QueryChildStatusExit);
     STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn query_device_descriptor(adapter: HANDLE, child_uid: ULONG, device_descriptor: *mut DXGK_DEVICE_DESCRIPTOR) -> NTSTATUS {
+    diag::hit(Stat::QueryDeviceDescriptorEnter);
     bringup::event("QueryDeviceDescriptor", child_uid);
     trace!("{}", function!());
 
@@ -496,7 +499,7 @@ unsafe extern "C" fn query_device_descriptor(adapter: HANDLE, child_uid: ULONG, 
     debug!("{}: edid len: {}, offset: {}, space: {}", function!(), edid.len(), offset, device_descriptor.DescriptorLength);
 
     if offset >= edid.len() {
-        return STATUS::MONITOR_NO_MORE_DESCRIPTOR_DATA.to_u32();
+        diag::hit(Stat::QueryDeviceDescriptorExit); return STATUS::MONITOR_NO_MORE_DESCRIPTOR_DATA.to_u32();
     }
 
     let len = core::cmp::min(device_descriptor.DescriptorLength as usize, edid.len() - offset);
@@ -507,10 +510,12 @@ unsafe extern "C" fn query_device_descriptor(adapter: HANDLE, child_uid: ULONG, 
 
     debug!("{}: copied range: {}..{}", function!(), offset, offset+len);
 
+    diag::hit(Stat::QueryDeviceDescriptorExit);
     STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn reset_device(adapter: HANDLE) {
+    bringup::event("ResetDevice", 0);
     info!("{}", function!());
 }
 
@@ -1238,14 +1243,27 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                 //warn!("{}: update for (alloc byte offset {} / total size {}): resource id {:?}", function!(), update.AllocationOffsetInBytes, alloc.size(), alloc.id());
 
                 if alloc.attach_pages(update.AllocationOffsetInBytes as u64, entries) {
-                    let needed = Command::attach_backing_virtual_dma_len(&alloc);
+                    // A resource can already carry backing: the bootstrap scanout buffer at
+                    // creation, or an earlier page-table batch. virtio-gpu ATTACH_BACKING
+                    // replaces the whole backing and the host rejects a second attach with
+                    // EINVAL (virgl_resource_attach_iov), so replace it explicitly first.
+                    // DETACH on a resource without backing is a no-op on the host.
+                    let Some(res_id) = alloc.id() else {
+                        error!("{}: cannot attach backing for resource without id {:?}", function!(), alloc);
+                        return STATUS::INVALID_PARAMETER.to_u32();
+                    };
+                    let detach_len = Command::detach_backing_dma_len();
+                    let needed = detach_len + Command::attach_backing_virtual_dma_len(&alloc);
                     if needed >= dmabuf.len() {
                         debug!("{}: attaching backing needs {} bytes, but only {} bytes are available", function!(), needed, dmabuf.len());
                         return STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER.to_u32();
                     }
 
                     build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
-                    let Some(cmd) = Command::attach_backing_virtual(&gpu.queue_channel().unwrap(), &alloc, dmabuf) else {
+                    let chan = gpu.queue_channel().unwrap();
+                    let (detach_dma, attach_dma) = dmabuf.split_at_mut(detach_len);
+                    dma_priv.commands.push(Command::detach_backing(&chan, res_id, detach_dma));
+                    let Some(cmd) = Command::attach_backing_virtual(&chan, &alloc, attach_dma) else {
                         error!("{}: failed to attach backing for {:?}", function!(), alloc);
                         return STATUS::INVALID_PARAMETER.to_u32();
                     };
@@ -1460,6 +1478,7 @@ unsafe extern "C" fn destroy_context(context: HANDLE) -> NTSTATUS {
 }
 
 unsafe extern "C" fn present(context: HANDLE, present: *mut DXGKARG_PRESENT) -> NTSTATUS {
+    bringup::event("Present", 0);
     trace!("{}", function!());
     let context = check_handle_arc!(context: DeviceContext);
     let present = check_arg!(mut present);
@@ -1545,6 +1564,7 @@ unsafe extern "C" fn patch(adapter: HANDLE, patch: *const DXGKARG_PATCH) -> NTST
 }
 
 unsafe extern "C" fn submit_command(adapter: HANDLE, submit_command: *const DXGKARG_SUBMITCOMMAND) -> NTSTATUS {
+    bringup::event("SubmitCommand", 0);
     diag::hit(Stat::SubmitEnter);
     let gpu = check_handle!(adapter: Adapter);
     let submit_command = check_arg!(submit_command);
@@ -1587,12 +1607,14 @@ unsafe extern "C" fn is_supported_vidpn(adapter: HANDLE, is_supported_vidpn: *mu
 }
 
 unsafe extern "C" fn recommend_functional_vidpn(adapter: HANDLE, recommend_functional_vidpn: *const DXGKARG_RECOMMENDFUNCTIONALVIDPN) -> NTSTATUS {
+    bringup::event("RecommendFunctionalVidPn", 0);
     info!("{}", function!());
 
     STATUS::GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN.to_u32()
 }
 
 unsafe extern "C" fn recommend_vidpn_topology(adapter: HANDLE, recommend_vidpn_topology: *const DXGKARG_RECOMMENDVIDPNTOPOLOGY) -> NTSTATUS {
+    bringup::event("RecommendVidPnTopology", 0);
     info!("{}", function!());
 
     STATUS::GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY.to_u32()
@@ -1631,12 +1653,14 @@ unsafe extern "C" fn enum_vidpn_cofunc_modality(adapter: HANDLE, enum_cofunc_mod
 }
 
 unsafe extern "C" fn set_vidpn_source_visibility(adapter: HANDLE, set_vidpn_source_visibility: *const DXGKARG_SETVIDPNSOURCEVISIBILITY) -> NTSTATUS {
+    bringup::event("SetVidPnSourceVisibility", 0);
     debug!("{}: not implemented", function!());
 
     STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_address: *const DXGKARG_SETVIDPNSOURCEADDRESS) -> NTSTATUS {
+    bringup::event("SetVidPnSourceAddress", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -1676,6 +1700,7 @@ unsafe extern "C" fn commit_vidpn(adapter: HANDLE, commit_vidpn: *const DXGKARG_
 }
 
 unsafe extern "C" fn update_active_vidpn_present_path(adapter: HANDLE, update_active_vidpn_present_path: *const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH) -> NTSTATUS {
+    bringup::event("UpdateActiveVidPnPresentPath", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -1695,6 +1720,7 @@ unsafe extern "C" fn update_active_vidpn_present_path(adapter: HANDLE, update_ac
 }
 
 unsafe extern "C" fn query_vidpn_hw_capability(adapter: HANDLE, vidpn_hw_caps: *mut DXGKARG_QUERYVIDPNHWCAPABILITY) -> NTSTATUS {
+    bringup::event("QueryVidPnHwCapability", 0);
     trace!("{}", function!());
     let gpu = check_handle!(adapter: Adapter);
     let vidpn_hw_caps = check_arg!(mut vidpn_hw_caps);
@@ -1721,6 +1747,7 @@ unsafe extern "C" fn query_vidpn_hw_capability(adapter: HANDLE, vidpn_hw_caps: *
 }
 
 unsafe extern "C" fn control_interrupt(adapter: HANDLE, interrupt_type: DXGK_INTERRUPT_TYPE, enable_interrupt: BOOLEAN) -> NTSTATUS {
+    bringup::event("ControlInterrupt", 0);
     trace!("{}: interrupt_type: {:?}, enable: {}", function!(), interrupt_type, enable_interrupt != 0);
     let gpu = check_handle!(adapter: Adapter);
 
@@ -1904,6 +1931,7 @@ unsafe extern "C" fn restart_from_timeout(adapter: HANDLE) -> NTSTATUS {
 }
 
 unsafe extern "C" fn control_interrupt2(adapter: HANDLE, interrupt_control: DXGKARG_CONTROLINTERRUPT2) -> NTSTATUS {
+    bringup::event("ControlInterrupt2", 0);
     trace!("{}: {:?}", function!(), interrupt_control);
     let gpu = check_handle!(adapter: Adapter);
 
@@ -1951,6 +1979,7 @@ unsafe extern "C" fn render_gdi(device: HANDLE, render_gdi: *mut DXGKARG_RENDERG
 */
 
 unsafe extern "C" fn submit_command_virtual(adapter: HANDLE, submit_command_virtual: *const DXGKARG_SUBMITCOMMANDVIRTUAL) -> NTSTATUS {
+    bringup::event("SubmitCommandVirtual", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -1987,6 +2016,7 @@ pub unsafe extern "C" fn destroy_hw_queue(hw_queue: HANDLE) -> NTSTATUS {
 }
 
 pub unsafe extern "C" fn submit_command_to_hw_queue(adapter: HANDLE, submit_command_to_hw_queue: *const DXGKARG_SUBMITCOMMANDTOHWQUEUE) -> NTSTATUS {
+    bringup::event("SubmitCommandToHwQueue", 0);
     error!("{}: not implemented", function!());
     STATUS::NOT_IMPLEMENTED.to_u32()
 }
